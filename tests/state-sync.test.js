@@ -112,3 +112,23 @@ test('sync-applied storage events from another tab are not treated as local edit
   await harness.window.BAState.syncState();
   assert.equal(puts(harness).length, 0);
 });
+
+test('a saved conflict is cleared when the server copy matches the local copy', async () => {
+  const serverData = { a: 1 };
+  const record = { key: 'baQuestionAnswers', data: serverData, revision: 7, updatedAt: 'now' };
+  const harness = createHarness([
+    { status: 200, body: { authenticated: true, csrf: 'csrf-token' } },
+    { status: 200, body: { stores: [record] } },
+    { status: 200, body: { stores: [record] } }
+  ]);
+  harness.localStorage.setItem('baQuestionAnswers', JSON.stringify(serverData));
+  harness.localStorage.setItem('baSyncConflictBackup', JSON.stringify({
+    baQuestionAnswers: { local: serverData, server: { a: 2 }, revision: 4, updatedAt: 'old', serverExists: true }
+  }));
+  await harness.window.BAState.initialize();
+  harness.calls.length = 0;
+  await harness.window.BAState.syncState();
+  assert.equal(harness.window.BAState.getSyncStatus(), 'Synced');
+  assert.equal(harness.localStorage.getItem('baSyncConflictBackup'), null);
+  assert.equal(puts(harness).length, 0);
+});

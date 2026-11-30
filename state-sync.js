@@ -182,6 +182,9 @@
       } else if (conflicts.has(key)) {
         const conflict = conflicts.get(key);
         conflict.server = record.data; conflict.revision = record.revision; conflict.updatedAt = record.updatedAt; conflict.serverExists = true;
+        if (sameStoredState(key, conflict.local, record.data)) {
+          conflicts.delete(key); dirty.delete(key); deleteIntents.delete(key);
+        }
       } else if (dirty.has(key)) {
         if (previousRevision !== record.revision) {
           if (sameStoredState(key, local, record.data)) { dirty.delete(key); deleteIntents.delete(key); }
