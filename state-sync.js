@@ -215,7 +215,10 @@
       revisions.set(key, record.revision);
       serverRecords.set(key, record);
     }
-    if (localBefore) migrationAvailable = [...localBefore].some(([key, raw]) => {
+    if (localBefore) migrationAvailable = [...localBefore].some(([key]) => {
+      if (conflicts.has(key) || dirty.has(key)) return false;
+      const raw = originalGet.call(localStorage, key);
+      if (raw === null) return false;
       let local; try { local = /^baNote(?:[1-9]|1[0-5])$/.test(key) ? raw : JSON.parse(raw); } catch { local = raw; }
       const record = server.get(key);
       return !record || JSON.stringify(local) !== JSON.stringify(record.data);
@@ -237,8 +240,7 @@
       const session = await request('/api/auth/session');
       if (!session.authenticated) { status = 'Not signed in'; render(); return; }
       csrf = session.csrf; status = 'Connecting'; render(); await loadRemote(localBefore);
-      if (migrationAvailable) status = 'Local progress ready to import';
-      else if (dirty.size) await syncState();
+      if (dirty.size) await syncState();
       render();
     } catch (error) {
       if (error.status === 401) csrf = '';
