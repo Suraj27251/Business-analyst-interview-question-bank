@@ -132,3 +132,43 @@ test('a saved conflict is cleared when the server copy matches the local copy', 
   assert.equal(harness.localStorage.getItem('baSyncConflictBackup'), null);
   assert.equal(puts(harness).length, 0);
 });
+
+test('a conflict in one store does not block saving answers', async () => {
+  const savedRecord = { key: 'baSavedQuestions', data: { server: true }, revision: 1, updatedAt: 'now' };
+  const harness = createHarness([
+    { status: 200, body: { authenticated: true, csrf: 'csrf-token' } },
+    { status: 200, body: { stores: [savedRecord] } },
+    { status: 200, body: { stores: [savedRecord] } },
+    { status: 200, body: { revision: 2, updatedAt: 'later' } }
+  ]);
+  harness.localStorage.setItem('baSavedQuestions', JSON.stringify({ local: true }));
+  await harness.window.BAState.initialize();
+  harness.calls.length = 0;
+  await harness.window.BAState.saveState('baQuestionAnswers', { q1: 'my answer' });
+  await harness.window.BAState.syncState();
+  const answerPut = puts(harness).find((call) => call.path === '/api/state/baQuestionAnswers');
+  assert.ok(answerPut);
+  assert.deepEqual(answerPut.body.data, { q1: 'my answer' });
+  assert.ok(!puts(harness).some((call) => call.path === '/api/state/baSavedQuestions'));
+  assert.equal(harness.window.BAState.getSyncStatus(), 'Conflict needs review');
+});
+
+test('baStudioRecent conflicts merge instead of blocking sync', async () => {
+  const localRecent = [{ id: 'a', at: 1, action: 'answered' }];
+  const serverRecent = [{ id: 'b', at: 2, action: 'rated' }];
+  const record = { key: 'baStudioRecent', data: serverRecent, revision: 1, updatedAt: 'now' };
+  const harness = createHarness([
+    { status: 200, body: { authenticated: true, csrf: 'csrf-token' } },
+    { status: 200, body: { stores: [record] } },
+    { status: 200, body: { stores: [record] } },
+    { status: 200, body: { revision: 2, updatedAt: 'later' } }
+  ]);
+  harness.localStorage.setItem('baStudioRecent', JSON.stringify(localRecent));
+  await harness.window.BAState.initialize();
+  harness.calls.length = 0;
+  await harness.window.BAState.syncState();
+  const recentPut = puts(harness).find((call) => call.path === '/api/state/baStudioRecent');
+  assert.ok(recentPut);
+  assert.deepEqual(recentPut.body.data.map((item) => item.id), ['b', 'a']);
+  assert.notEqual(harness.window.BAState.getSyncStatus(), 'Conflict needs review');
+});

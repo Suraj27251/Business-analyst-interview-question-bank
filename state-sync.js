@@ -46,6 +46,17 @@
     }
     return JSON.stringify(left) === JSON.stringify(right);
   }
+  function mergeRecent(left, right) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return null;
+    const seen = new Set(), merged = [];
+    for (const item of [...left, ...right]) {
+      if (!item || typeof item !== 'object') continue;
+      const id = `${item.id || ''}|${item.at || ''}|${item.action || ''}`;
+      if (seen.has(id)) continue;
+      seen.add(id); merged.push(item);
+    }
+    return merged.sort((a, b) => Number(b.at || 0) - Number(a.at || 0)).slice(0, 20);
+  }
   function activeSession(key, value) {
     if (!value) return false;
     if (key === 'baFocusSession') return typeof value === 'object';
@@ -182,7 +193,12 @@
       } else if (conflicts.has(key)) {
         const conflict = conflicts.get(key);
         conflict.server = record.data; conflict.revision = record.revision; conflict.updatedAt = record.updatedAt; conflict.serverExists = true;
-        if (sameStoredState(key, conflict.local, record.data)) {
+        const merged = key === 'baStudioRecent' ? mergeRecent(conflict.local, record.data) : null;
+        if (merged) {
+          if (!sameStoredState(key, merged, local)) { setLocal(key, merged); applied = true; }
+          if (!sameStoredState(key, merged, record.data)) dirty.add(key);
+          conflicts.delete(key);
+        } else if (sameStoredState(key, conflict.local, record.data)) {
           conflicts.delete(key); dirty.delete(key); deleteIntents.delete(key);
         }
       } else if (dirty.has(key)) {
@@ -250,16 +266,15 @@
         if (error.status === 401) csrf = '';
         status = error.status === 401 ? 'Not signed in' : error.status === 403 ? 'Sync failed' : 'Offline'; render(); return;
       }
-      if (migrationAvailable) { status = 'Local progress ready to import'; render(); return; }
     }
     try { await loadRemote(); } catch (error) {
       if (error.status === 401) csrf = '';
       status = error.status === 401 ? 'Not signed in' : error.status === 403 ? 'Sync failed' : 'Offline'; render(); return;
     }
-    if (conflicts.size) { status = 'Conflict needs review'; render(); return; }
-    if (!dirty.size) { status = migrationAvailable ? 'Local progress ready to import' : 'Synced'; render(); return; }
+    if (!dirty.size) { status = conflicts.size ? 'Conflict needs review' : migrationAvailable ? 'Local progress ready to import' : 'Synced'; render(); return; }
     status = 'Saving'; render();
     for (const key of [...dirty]) {
+      if (conflicts.has(key)) continue;
       try {
         const version = changeVersion.get(key) || 0;
         const data = deleteIntents.has(key) ? null : read(key), revision = revisions.get(key) || 0;
@@ -272,13 +287,13 @@
           const current = error.body.current;
           conflicts.set(key, { local: deleteIntents.has(key) ? null : read(key), server: current && current.data, revision: current ? current.revision : 0, updatedAt: current && current.updatedAt, serverExists: Boolean(current) });
           persistConflicts();
-          status = 'Conflict needs review'; render(); return;
+          status = 'Conflict needs review'; render(); continue;
         }
         if (error.status === 401) csrf = '';
         status = error.status === 401 ? 'Not signed in' : error.status === 403 ? 'Sync failed' : 'Offline'; render(); return;
       }
     }
-    status = dirty.size ? 'Saving' : migrationAvailable ? 'Local progress ready to import' : 'Synced'; render();
+    status = conflicts.size ? 'Conflict needs review' : dirty.size ? 'Saving' : migrationAvailable ? 'Local progress ready to import' : 'Synced'; render();
   }
   async function migrateLocalState() {
     if (!csrf) return;
