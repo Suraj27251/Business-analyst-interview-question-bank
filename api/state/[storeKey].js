@@ -30,6 +30,9 @@ export default async function handler(req, res) {
     }
     await client.query('COMMIT');
     json(res, 200, { revision: Number(rows[0].revision), updatedAt: rows[0].updated_at });
-  } catch { await client.query('ROLLBACK').catch(() => {}); json(res, 503, { error: 'state_unavailable' }); }
+  } catch {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    json(res, 503, { error: 'state_unavailable' });
+  }
   finally { client?.release(); }
 }

@@ -8,8 +8,9 @@
     'baStudioMockSession', 'baStudioMockHistory'];
   const keySet = new Set(keys), revisions = new Map(), dirty = new Set(), conflicts = new Map(), deleteIntents = new Set(), changeVersion = new Map();
   const serverRecords = new Map();
+  const tabId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
   let csrf = '', initialized = false, applying = false, timer = 0, status = 'Not signed in';
-  let migrationAvailable = false;
+  let migrationAvailable = false, syncInFlight = null, syncQueued = false;
   let bootstrapLocal = new Map();
   const originalSet = Storage.prototype.setItem, originalRemove = Storage.prototype.removeItem, originalGet = Storage.prototype.getItem;
 
@@ -19,9 +20,24 @@
     if (/^baNote(?:[1-9]|1[0-5])$/.test(key)) return raw;
     try { return JSON.parse(raw); } catch { return raw; }
   }
+  function appliedMarkers() {
+    try { return JSON.parse(originalGet.call(localStorage, 'baSyncApplied') || '{}'); } catch { return {}; }
+  }
+  function markApplied(key, value) {
+    try {
+      const markers = appliedMarkers(), now = Date.now();
+      for (const [storedKey, marker] of Object.entries(markers)) if (now - marker.at > 10000) delete markers[storedKey];
+      markers[key] = { tabId, at: now, value: String(value) };
+      originalSet.call(localStorage, 'baSyncApplied', JSON.stringify(markers));
+    } catch {}
+  }
   function setLocal(key, value) {
     applying = true;
-    try { originalSet.call(localStorage, key, /^baNote(?:[1-9]|1[0-5])$/.test(key) ? String(value) : JSON.stringify(value)); } finally { applying = false; }
+    try {
+      const serialized = /^baNote(?:[1-9]|1[0-5])$/.test(key) ? String(value) : JSON.stringify(value);
+      markApplied(key, serialized);
+      originalSet.call(localStorage, key, serialized);
+    } finally { applying = false; }
   }
   function sameStoredState(key, left, right) {
     if (key === 'baFocusSession' && left && right && left.running && right.running) {
@@ -78,6 +94,7 @@
     if (applying || !keySet.has(key)) return;
     if (removed) deleteIntents.add(key); else deleteIntents.delete(key);
     dirty.add(key); changeVersion.set(key, (changeVersion.get(key) || 0) + 1); status = initialized ? 'Saving' : 'Connecting'; render();
+    if (syncInFlight) syncQueued = true;
     clearTimeout(timer); timer = setTimeout(() => syncState(), 900);
   }
   function syncNeeded(key, oldRaw, nextRaw) {
@@ -108,7 +125,17 @@
       get() { return originalGet.call(localStorage, key); },
       set(value) { const old = originalGet.call(localStorage, key); originalSet.call(localStorage, key, String(value)); if (syncNeeded(key, old, String(value))) mark(key); } }); } catch { /* Browser may expose a nonconfigurable Storage property. */ }
   }
-  window.addEventListener('storage', (event) => { if (event.key && keySet.has(event.key)) mark(event.key, event.newValue === null); });
+  window.addEventListener('storage', (event) => {
+    if (!event.key || !keySet.has(event.key)) return;
+    const marker = appliedMarkers()[event.key];
+    if (marker && marker.tabId !== tabId && marker.value === event.newValue && Date.now() - marker.at < 10000) {
+      const record = serverRecords.get(event.key);
+      if (record) revisions.set(event.key, record.revision);
+      if (event.newValue === null) { dirty.delete(event.key); deleteIntents.delete(event.key); }
+      return;
+    }
+    mark(event.key, event.newValue === null);
+  });
 
   function exportLocalState() {
     const stores = {};
@@ -130,6 +157,16 @@
     if (!response.ok) { const error = new Error(body.error || 'request_failed'); error.status = response.status; error.body = body; throw error; }
     return body;
   }
+  async function putState(key, data, revision) {
+    let nextRevision = revision;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await request('/api/state/' + encodeURIComponent(key), { method: 'PUT', body: JSON.stringify({ revision: nextRevision, data }) }); }
+      catch (error) {
+        if (error.status !== 409 || attempt === 1 || !error.body.current || !sameStoredState(key, data, error.body.current.data)) throw error;
+        nextRevision = error.body.current.revision;
+      }
+    }
+  }
   async function loadRemote(localBefore) {
     const wasInitialized = initialized, previousRecords = new Map(serverRecords);
     const result = await request('/api/state');
@@ -146,7 +183,10 @@
         const conflict = conflicts.get(key);
         conflict.server = record.data; conflict.revision = record.revision; conflict.updatedAt = record.updatedAt; conflict.serverExists = true;
       } else if (dirty.has(key)) {
-        if (previousRevision !== record.revision) conflicts.set(key, { local, server: record.data, revision: record.revision, updatedAt: record.updatedAt, serverExists: true });
+        if (previousRevision !== record.revision) {
+          if (sameStoredState(key, local, record.data)) { dirty.delete(key); deleteIntents.delete(key); }
+          else conflicts.set(key, { local, server: record.data, revision: record.revision, updatedAt: record.updatedAt, serverExists: true });
+        }
       } else if (previousRevision !== undefined && previousRevision !== record.revision && previous && sameStoredState(key, local, previous.data)) {
         if (activeSession(key, local) && differs) conflicts.set(key, { local, server: record.data, revision: record.revision, updatedAt: record.updatedAt, serverExists: true });
         else if (differs) { setLocal(key, record.data); applied = true; }
@@ -191,6 +231,15 @@
     setLocal(key, value); mark(key);
   }
   async function syncState() {
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = performSync();
+    try { return await syncInFlight; }
+    finally {
+      syncInFlight = null;
+      if (syncQueued) { syncQueued = false; await syncState(); }
+    }
+  }
+  async function performSync() {
     if (!csrf) { status = 'Not signed in'; render(); return; }
     if (!initialized) {
       status = 'Connecting'; render();
@@ -211,7 +260,7 @@
       try {
         const version = changeVersion.get(key) || 0;
         const data = deleteIntents.has(key) ? null : read(key), revision = revisions.get(key) || 0;
-        const saved = await request('/api/state/' + encodeURIComponent(key), { method: 'PUT', body: JSON.stringify({ revision, data }) });
+        const saved = await putState(key, data, revision);
         revisions.set(key, saved.revision);
         serverRecords.set(key, { key, data, revision: saved.revision, updatedAt: saved.updatedAt });
         if ((changeVersion.get(key) || 0) === version) { dirty.delete(key); deleteIntents.delete(key); }
